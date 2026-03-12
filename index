@@ -1,0 +1,581 @@
+import { useState, useRef } from "react";
+import Papa from "papaparse";
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+// Set this to your deployed Cloudflare Worker URL after following SETUP.md.
+// e.g. "https://tucor-proxy.YOUR-NAME.workers.dev"
+const RPC_URL = "https://nlp-auth.cwolinski.workers.dev/";
+
+// ─── Utility ──────────────────────────────────────────────────────────────────
+
+// Standard RPC call — returns result, throws on error
+async function rpcCall(method, params, token = null) {
+  const headers = { "Content-Type": "application/json" };
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+
+  const res = await fetch(RPC_URL, {
+    method: "POST",
+    headers,
+    credentials: "include", // works via worker — specific origin, not wildcard *
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+  const json = await res.json();
+  if (json.error) throw new Error(json.error.message || JSON.stringify(json.error));
+  return json.result;
+}
+
+// Login call: POSTs credentials through the worker proxy which properly forwards
+// Set-Cookie headers and allows credentials (unlike the raw API with wildcard CORS).
+async function loginAndGetToken(email, password) {
+  const res = await fetch(RPC_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "user.login",
+      params: { email, password },
+    }),
+  });
+
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+  const json = await res.json();
+  if (json.error) throw new Error(json.error.message || JSON.stringify(json.error));
+
+  // Give the browser a moment to commit the Set-Cookie, then scan document.cookie
+  await new Promise((r) => setTimeout(r, 50));
+
+  const stCookie = document.cookie
+    .split(";")
+    .map((c) => c.trim())
+    .find((c) => c.toLowerCase().startsWith("st:") || c.toLowerCase().startsWith("st="));
+  if (stCookie) {
+    const token = stCookie.split(/[=:]/)[1]?.trim();
+    if (token) return token;
+  }
+
+  // Fallback: server may also echo the token in the JSON body
+  const result = json.result ?? {};
+  const token =
+    result.session_token ??
+    result.token ??
+    result.st ??
+    result.access_token ??
+    (typeof result === "string" ? result : null);
+  if (token) return token;
+
+  throw new Error(
+    "Login responded OK but no session token was found. " +
+    "Raw result: " + JSON.stringify(result).slice(0, 300)
+  );
+}
+
+
+// ─── Sub-components ───────────────────────────────────────────────────────────
+function Label({ children }) {
+  return <span style={styles.label}>{children}</span>;
+}
+
+function Input({ style, ...props }) {
+  return <input style={{ ...styles.input, ...style }} {...props} />;
+}
+
+function Select({ children, style, ...props }) {
+  return (
+    <select style={{ ...styles.input, ...style }} {...props}>
+      {children}
+    </select>
+  );
+}
+
+function Radio({ label, checked, onChange }) {
+  return (
+    <label style={styles.radioLabel}>
+      <input type="radio" checked={checked} onChange={onChange} style={{ accentColor: "#1a1a1a" }} />
+      <span style={{ fontSize: 13 }}>{label}</span>
+    </label>
+  );
+}
+
+function Section({ title, children }) {
+  return (
+    <div style={styles.section}>
+      <h2 style={styles.sectionTitle}>{title}</h2>
+      {children}
+    </div>
+  );
+}
+
+function ErrorBox({ message }) {
+  if (!message) return null;
+  return <div style={styles.errorBox}>{message}</div>;
+}
+
+function SuccessBadge({ message }) {
+  return <div style={styles.successBadge}>✓ {message}</div>;
+}
+
+// ─── Authorization Section ────────────────────────────────────────────────────
+function AuthSection({ onAuthorized }) {
+  const [authType, setAuthType] = useState("login");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+
+  const [authorized, setAuthorized] = useState(false);
+  const [sessionToken, setSessionToken] = useState(null);
+  const [interfaces, setInterfaces] = useState([]);
+  const [selectedInterface, setSelectedInterface] = useState("");
+  const [interfaceConnected, setInterfaceConnected] = useState(false);
+
+  const handleAuthTypeChange = (type) => {
+    setAuthType(type);
+    setAuthorized(false);
+    setError(null);
+    setInterfaces([]);
+    setSelectedInterface("");
+    setInterfaceConnected(false);
+    onAuthorized(null);
+  };
+
+  const handleAuthorize = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      let token;
+      if (authType === "login") {
+        token = await loginAndGetToken(email, password);
+      } else {
+        if (!apiKey.trim()) throw new Error("Please enter an API key.");
+        token = apiKey.trim();
+      }
+
+      setSessionToken(token);
+
+      // interface.search — result shape: { items: [...], total: N }
+      // Each item: { id, data: { hostname } }
+      const searchResult = await rpcCall("interface.search", {}, token);
+      const items = searchResult?.items ?? [];
+      if (!Array.isArray(items) || items.length === 0) {
+        throw new Error("No controllers found for this account.");
+      }
+
+      setInterfaces(
+        items.map((item) => ({
+          id: item.id,
+          hostname: item.data?.hostname || item.description || `Controller ${item.id}`,
+        }))
+      );
+      setAuthorized(true);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleControllerSelect = async (interfaceId) => {
+    setSelectedInterface(interfaceId);
+    setInterfaceConnected(false);
+    onAuthorized(null);
+    if (!interfaceId) return;
+
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await rpcCall(
+        "users.interface",
+        { session_token: sessionToken, interface_id: interfaceId },
+        sessionToken
+      );
+      const ifToken = result?.interface_token;
+      if (!ifToken) throw new Error("No interface token returned.");
+      setInterfaceConnected(true);
+      onAuthorized(ifToken);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <Section title="Authorization">
+      <ErrorBox message={error} />
+
+      <div style={styles.row}>
+        <Label>Auth Method</Label>
+        <div style={styles.radioGroup}>
+          <Radio label="NLPNet Log-in" checked={authType === "login"} onChange={() => handleAuthTypeChange("login")} />
+          <Radio label="API Key" checked={authType === "apikey"} onChange={() => handleAuthTypeChange("apikey")} />
+        </div>
+      </div>
+
+      {authType === "login" ? (
+        <div style={styles.grid2}>
+          <div style={styles.field}>
+            <Label>Email</Label>
+            <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="email@example.com" />
+          </div>
+          <div style={styles.field}>
+            <Label>Password</Label>
+            <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="••••••••" />
+          </div>
+        </div>
+      ) : (
+        <div style={styles.field}>
+          <Label>API Key</Label>
+          <Input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="Enter your API key" style={{ maxWidth: 480 }} />
+        </div>
+      )}
+
+      <button onClick={handleAuthorize} disabled={loading} style={styles.btn}>
+        {loading ? "Authorizing…" : "Authorize"}
+      </button>
+
+      {authorized && (
+        <div style={{ marginTop: 20, paddingTop: 16, borderTop: "1px solid #ddd" }}>
+          <div style={styles.field}>
+            <Label>Select Controller</Label>
+            <Select value={selectedInterface} onChange={(e) => handleControllerSelect(e.target.value)} style={{ maxWidth: 360 }}>
+              <option value="">-- Select a Controller --</option>
+              {interfaces.map((item) => (
+                <option key={item.id} value={item.id}>{item.hostname}</option>
+              ))}
+            </Select>
+          </div>
+          {interfaceConnected && <SuccessBadge message="Controller Connected" />}
+        </div>
+      )}
+    </Section>
+  );
+}
+
+// ─── CSV Section ──────────────────────────────────────────────────────────────
+function CsvSection({ onCsvReady }) {
+  const fileRef = useRef(null);
+  const [columns, setColumns] = useState([]);
+  const [selectedCol, setSelectedCol] = useState("");
+  const [options, setOptions] = useState([]);
+
+  const handleFile = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    Papa.parse(file, {
+      header: true,
+      skipEmptyLines: true,
+      complete: (results) => {
+        const cols = results.meta.fields ?? [];
+        setColumns(cols);
+        const col = cols[0] ?? "";
+        setSelectedCol(col);
+        const opts = col ? [...new Set(results.data.map((r) => r[col]))].filter(Boolean) : [];
+        setOptions(opts);
+        onCsvReady({ data: results.data, column: col, options: opts });
+      },
+    });
+  };
+
+  const handleColChange = (col) => {
+    setSelectedCol(col);
+    // re-read from existing parse — we'd need to store full data; for simplicity signal parent
+    onCsvReady({ column: col, options: [] }); // parent will re-derive if needed
+  };
+
+  return (
+    <Section title="CSV Data (Optional)">
+      <div style={styles.grid2}>
+        <div style={styles.field}>
+          <Label>Upload CSV</Label>
+          <input type="file" accept=".csv" ref={fileRef} onChange={handleFile} style={{ fontSize: 13 }} />
+        </div>
+        {columns.length > 0 && (
+          <div style={styles.field}>
+            <Label>Address Column</Label>
+            <Select value={selectedCol} onChange={(e) => handleColChange(e.target.value)}>
+              {columns.map((c) => <option key={c} value={c}>{c}</option>)}
+            </Select>
+          </div>
+        )}
+      </div>
+    </Section>
+  );
+}
+
+// ─── Add Station Section ──────────────────────────────────────────────────────
+const EMPTY_FORM = {
+  description: "", decoderAddress: "", stationNumber: "",
+  stationGroup: "Default", precipRate: "", expectedFlow: "",
+  pipe: "Default Pipe", lookupValue: "", newDecoderAddress: "",
+};
+
+function AddStationSection({ csvOptions, onAddStation }) {
+  const [stationType, setStationType] = useState("New");
+  const [newMode, setNewMode] = useState("basic");
+  const [existingMode, setExistingMode] = useState("no-changes");
+  const [lookupBy, setLookupBy] = useState("address");
+  const [form, setForm] = useState(EMPTY_FORM);
+
+  const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    const station = {
+      id: Math.random().toString(36).slice(2, 9),
+      type: stationType,
+      mode: stationType === "New" ? newMode : existingMode,
+      lookupBy: stationType === "Existing" ? lookupBy : undefined,
+      ...form,
+    };
+    onAddStation(station);
+    setForm(EMPTY_FORM);
+  };
+
+  const isNew = stationType === "New";
+  const isExisting = stationType === "Existing";
+  const isAdvanced = newMode === "advanced";
+  const isMakeChanges = existingMode === "make-changes";
+
+  return (
+    <Section title="Add Station">
+      <form onSubmit={handleSubmit}>
+        {/* Station Type + Mode */}
+        <div style={styles.grid2}>
+          <div style={styles.field}>
+            <Label>Station Type</Label>
+            <div style={styles.radioGroup}>
+              <Radio label="New Station" checked={isNew} onChange={() => setStationType("New")} />
+              <Radio label="Existing Station" checked={isExisting} onChange={() => setStationType("Existing")} />
+            </div>
+          </div>
+
+          {isNew && (
+            <div style={styles.field}>
+              <Label>Mode</Label>
+              <div style={styles.radioGroup}>
+                <Radio label="Basic" checked={newMode === "basic"} onChange={() => setNewMode("basic")} />
+                <Radio label="Advanced" checked={newMode === "advanced"} onChange={() => setNewMode("advanced")} />
+              </div>
+            </div>
+          )}
+
+          {isExisting && (
+            <div style={styles.field}>
+              <Label>Mode</Label>
+              <div style={styles.radioGroup}>
+                <Radio label="No Changes" checked={existingMode === "no-changes"} onChange={() => setExistingMode("no-changes")} />
+                <Radio label="Make Changes" checked={existingMode === "make-changes"} onChange={() => setExistingMode("make-changes")} />
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div style={{ borderTop: "1px solid #ddd", paddingTop: 20, marginTop: 4 }}>
+          <div style={styles.grid2}>
+
+            {/* ── NEW STATION ── */}
+            {isNew && (
+              <>
+                <div style={styles.field}>
+                  <Label>Description</Label>
+                  <Input required value={form.description} onChange={set("description")} placeholder="e.g. Front Lawn" />
+                </div>
+                <div style={styles.field}>
+                  <Label>Decoder Address</Label>
+                  <Input list="csv-opts" required value={form.decoderAddress} onChange={set("decoderAddress")} placeholder="Enter or select address…" />
+                </div>
+
+                {isAdvanced && (
+                  <>
+                    <div style={styles.field}>
+                      <Label>Precip Rate</Label>
+                      <Input required value={form.precipRate} onChange={set("precipRate")} placeholder="0.00" />
+                    </div>
+                    <div style={styles.field}>
+                      <Label>Expected Flow</Label>
+                      <Input required value={form.expectedFlow} onChange={set("expectedFlow")} placeholder="0.00" />
+                    </div>
+                    <div style={styles.field}>
+                      <Label>Pipe</Label>
+                      <Select value={form.pipe} onChange={set("pipe")}>
+                        <option>Default Pipe</option>
+                      </Select>
+                    </div>
+                    <div style={styles.field}>
+                      <Label>Station Group</Label>
+                      <Select value={form.stationGroup} onChange={set("stationGroup")}>
+                        <option>Default</option>
+                      </Select>
+                    </div>
+                  </>
+                )}
+              </>
+            )}
+
+            {/* ── EXISTING STATION ── */}
+            {isExisting && (
+              <>
+                <div style={styles.field}>
+                  <Label>Lookup By</Label>
+                  <div style={styles.radioGroup}>
+                    <Radio label="Decoder Address" checked={lookupBy === "address"} onChange={() => setLookupBy("address")} />
+                    <Radio label="Station ID" checked={lookupBy === "id"} onChange={() => setLookupBy("id")} />
+                  </div>
+                </div>
+                <div style={styles.field}>
+                  <Label>{lookupBy === "address" ? "Existing Decoder Address" : "Station ID"}</Label>
+                  <Input
+                    list={lookupBy === "address" ? "csv-opts" : undefined}
+                    required value={form.lookupValue} onChange={set("lookupValue")}
+                    placeholder={lookupBy === "address" ? "Enter or select address…" : "Enter station ID…"}
+                  />
+                </div>
+                <div style={styles.field}>
+                  <Label>New Decoder Address</Label>
+                  <Input required value={form.newDecoderAddress} onChange={set("newDecoderAddress")} placeholder="Enter new address…" />
+                </div>
+
+                {isMakeChanges && (
+                  <>
+                    <div style={styles.field}>
+                      <Label>Description</Label>
+                      <Input required value={form.description} onChange={set("description")} placeholder="e.g. Front Lawn" />
+                    </div>
+                    <div style={styles.field}>
+                      <Label>Station Group</Label>
+                      <Select value={form.stationGroup} onChange={set("stationGroup")}>
+                        <option>Default</option>
+                      </Select>
+                    </div>
+                    <div style={styles.field}>
+                      <Label>Pipe</Label>
+                      <Select value={form.pipe} onChange={set("pipe")}>
+                        <option>Default Pipe</option>
+                      </Select>
+                    </div>
+                    <div style={styles.field}>
+                      <Label>Precip Rate</Label>
+                      <Input required value={form.precipRate} onChange={set("precipRate")} placeholder="0.00" />
+                    </div>
+                    <div style={styles.field}>
+                      <Label>Expected Flow</Label>
+                      <Input required value={form.expectedFlow} onChange={set("expectedFlow")} placeholder="0.00" />
+                    </div>
+                  </>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+
+        <datalist id="csv-opts">
+          {csvOptions.map((o, i) => <option key={i} value={o} />)}
+        </datalist>
+
+        <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 20 }}>
+          <button type="submit" style={styles.btn}>Add to List</button>
+        </div>
+      </form>
+    </Section>
+  );
+}
+
+// ─── Station Table ─────────────────────────────────────────────────────────────
+function StationTable({ stations, onRemove }) {
+  return (
+    <Section title="Station List">
+      <div style={{ overflowX: "auto" }}>
+        <table style={styles.table}>
+          <thead>
+            <tr style={{ background: "#f5f5f5" }}>
+              {["Type", "Mode", "Address / ID", "Description", "Group", "Flow / Precip", ""].map((h) => (
+                <th key={h} style={styles.th}>{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {stations.length === 0 ? (
+              <tr>
+                <td colSpan={7} style={{ ...styles.td, textAlign: "center", color: "#999", fontStyle: "italic", padding: "28px 0" }}>
+                  No stations added yet.
+                </td>
+              </tr>
+            ) : (
+              stations.map((s) => (
+                <tr key={s.id}>
+                  <td style={styles.td}>{s.type}</td>
+                  <td style={styles.td}>{s.mode}</td>
+                  <td style={styles.td}>{s.decoderAddress || s.lookupValue}</td>
+                  <td style={styles.td}>{s.description || "—"}</td>
+                  <td style={styles.td}>{s.stationGroup}</td>
+                  <td style={styles.td}>{s.expectedFlow ? `${s.expectedFlow} / ${s.precipRate}` : "—"}</td>
+                  <td style={styles.td}>
+                    <button onClick={() => onRemove(s.id)} style={styles.removeBtn}>✕</button>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+    </Section>
+  );
+}
+
+// ─── Root App ──────────────────────────────────────────────────────────────────
+export default function App() {
+  const [interfaceToken, setInterfaceToken] = useState(null);
+  const [csvOptions, setCsvOptions] = useState([]);
+  const [stations, setStations] = useState([]);
+
+  const handleCsvReady = ({ options }) => {
+    if (options?.length) setCsvOptions(options);
+  };
+
+  const addStation = (station) => setStations((prev) => [...prev, station]);
+  const removeStation = (id) => setStations((prev) => prev.filter((s) => s.id !== id));
+
+  return (
+    <div style={styles.page}>
+      <h1 style={styles.pageTitle}>Decoder Install Wizard</h1>
+      <AuthSection onAuthorized={setInterfaceToken} />
+      <CsvSection onCsvReady={handleCsvReady} />
+      <AddStationSection csvOptions={csvOptions} onAddStation={addStation} />
+      <StationTable stations={stations} onRemove={removeStation} />
+    </div>
+  );
+}
+
+// ─── Styles ────────────────────────────────────────────────────────────────────
+const styles = {
+  page: { padding: "32px 40px", maxWidth: 900, margin: "0 auto", fontFamily: "'Courier New', Courier, monospace", color: "#1a1a1a" },
+  pageTitle: { fontSize: 22, fontWeight: 900, letterSpacing: 1, textTransform: "uppercase", marginBottom: 28 },
+
+  section: { border: "1px solid #bbb", padding: "20px 24px", marginBottom: 20, background: "#fff" },
+  sectionTitle: { fontSize: 11, fontWeight: 700, letterSpacing: 2, textTransform: "uppercase", borderBottom: "1px solid #bbb", paddingBottom: 10, marginBottom: 18, margin: "0 0 18px 0" },
+
+  grid2: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: "16px 24px" },
+  row: { marginBottom: 14 },
+  field: { display: "flex", flexDirection: "column", gap: 4 },
+
+  label: { fontSize: 10, fontWeight: 700, letterSpacing: 1.5, textTransform: "uppercase", color: "#333" },
+  input: { border: "1px solid #bbb", padding: "7px 10px", fontSize: 13, outline: "none", fontFamily: "inherit", background: "#fafafa", width: "100%", boxSizing: "border-box" },
+
+  radioGroup: { display: "flex", gap: 20, flexWrap: "wrap", alignItems: "center", marginTop: 2 },
+  radioLabel: { display: "flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: 13 },
+
+  btn: { border: "1px solid #1a1a1a", background: "#fff", padding: "8px 18px", fontSize: 11, fontWeight: 700, letterSpacing: 1.5, textTransform: "uppercase", cursor: "pointer", fontFamily: "inherit", marginTop: 16 },
+
+  errorBox: { background: "#fff0f0", border: "1px solid #f0b0b0", color: "#c00", fontSize: 12, padding: "8px 12px", marginBottom: 14 },
+  successBadge: { marginTop: 10, fontSize: 11, color: "#0a7a0a", fontWeight: 700, letterSpacing: 1 },
+
+  table: { width: "100%", borderCollapse: "collapse", fontSize: 13 },
+  th: { padding: "8px 12px", fontWeight: 700, fontSize: 11, letterSpacing: 1, textTransform: "uppercase", borderBottom: "2px solid #bbb", textAlign: "left" },
+  td: { padding: "8px 12px", borderBottom: "1px solid #e5e5e5" },
+  removeBtn: { background: "none", border: "none", cursor: "pointer", color: "#aaa", fontSize: 14, padding: 0 },
+};
